@@ -254,6 +254,7 @@ const state = {};    // tf -> { cs, last, ind, signals, rejected, up }
 const open = [];     // sonucu beklenen sinyaller
 const seen = new Set();
 let updOffset = 0;
+let muted = false; // true: mesajlar yine gelir ama sessiz (bildirim sesi yok)
 
 async function refresh(tf, full) {
   const st = state[tf] || (state[tf] = { cs: [], last: -1 });
@@ -278,7 +279,7 @@ async function processTf(tf) {
       if (s.i <= prevLast || seen.has(key)) continue;
       seen.add(key);
       log(`SİNYAL ${tf} ${s.side} güç ${s.score} @ ${f2(s.entry)}`);
-      await say(signalMessage(s, tf, historyStats(st.signals, s.side, s.i), htfOf(tf)));
+      await say(signalMessage(s, tf, historyStats(st.signals, s.side, s.i), htfOf(tf)), muted);
       open.push({ tf, sig: s });
     }
   }
@@ -300,7 +301,7 @@ async function processTf(tf) {
       const raw = (exit - o.sig.entry) / o.sig.entry * 100 * (isLong ? 1 : -1);
       open.splice(k, 1);
       log(`SONUÇ ${tf} ${status}`);
-      await say(resultMessage({ tf, sig: o.sig, status, exit, bars, pct: raw - CFG.feePct }), status === 'timeout');
+      await say(resultMessage({ tf, sig: o.sig, status, exit, bars, pct: raw - CFG.feePct }), status === 'timeout' || muted);
     }
   }
 }
@@ -318,6 +319,45 @@ function statusText() {
   return L.join('\n');
 }
 
+const sideTr = s => s.side === 'long' ? 'AL' : 'SAT';
+const resTr = r => r.status === 'open' ? `açık (${pct(r.pct)})` : r.status === 'win' ? `hedef ${pct(r.pct)}` : r.status === 'loss' ? `stop ${pct(r.pct)}` : `süre doldu ${pct(r.pct)}`;
+const allSignals = () => CFG.tfs.flatMap(tf => (state[tf]?.signals || []).map(s => ({ ...s, tf, closeT: s.t + TF_MS[tf] }))).sort((a, b) => a.closeT - b.closeT);
+
+function lastText() {
+  const L = allSignals().slice(-5).reverse();
+  if (!L.length) return 'Henüz sinyal yok.';
+  return '🕘 <b>Son sinyaller</b>\n' + L.map(s => `${s.side === 'long' ? '🟢' : '🔴'} ${hhmm(s.closeT)} · ${TF_LABEL[s.tf]} · ${sideTr(s)} ${s.score}/5 · $${f2(s.entry)} → ${resTr(s.result)}`).join('\n');
+}
+function summaryText() {
+  const today = dayOf(Date.now(), CFG), L = allSignals().filter(s => dayOf(s.closeT, CFG) === today);
+  if (!L.length) return '📅 Bugün henüz sinyal yok.';
+  const done = L.filter(s => s.result.status !== 'open'), w = done.filter(s => s.result.status === 'win').length, l = done.filter(s => s.result.status === 'loss').length;
+  const t = done.reduce((a, s) => a + s.result.pct, 0);
+  return `📅 <b>Bugünün özeti</b> (gece yarısından beri)\nSinyal: ${L.length} (${L.length - done.length} açık)\nHedef: ${w} · Stop: ${l} · Süre dolan: ${done.length - w - l}\nSonuçlanan işlemlerin toplam net sonucu: <b>${pct(t)}</b> (komisyon dahil)`;
+}
+function priceText() {
+  const st = state[CFG.tfs[0]]; const k = st && st.cs[st.cs.length - 1];
+  return k ? `ETH/USDT: <b>$${f2(k.c)}</b>` : 'Fiyat henüz alınamadı.';
+}
+const HELP = 'Komutlar:\n/durum — anlık durum\n/fiyat — ETH fiyatı\n/son — son 5 sinyal\n/ozet — bugünün özeti\n/guc 2 — en düşük sinyal gücünü 1-5 arası değiştir\n/sessiz — mesajlar gelsin ama ses çıkarmasın\n/sesli — bildirim sesini geri aç\n\nNot: /guc ve /sessiz ayarları bot yenilenince (yaklaşık 6 saatte bir) varsayılana döner.';
+
+async function runCommand(cmd, arg) {
+  if (cmd === '/durum' || cmd === '/status') return say(statusText());
+  if (cmd === '/fiyat') return say(priceText());
+  if (cmd === '/son') return say(lastText());
+  if (cmd === '/ozet') return say(summaryText());
+  if (cmd === '/sessiz') { muted = true; return say('🔕 Sessiz mod açık: sinyaller gelmeye devam eder ama bildirim sesi çıkarmaz. Geri açmak için /sesli', true); }
+  if (cmd === '/sesli') { muted = false; return say('🔔 Bildirim sesi açık.'); }
+  if (cmd === '/guc') {
+    const n = Number(arg);
+    if (!Number.isInteger(n) || n < 1 || n > 5) return say(`Şu anki en düşük güç: ${CFG.minScore}/5. Değiştirmek için örneğin /guc 2 yaz (1-5 arası).`);
+    CFG.minScore = n;
+    for (const tf of CFG.tfs) { recompute(tf); for (const s of state[tf].signals) seen.add(`${tf}:${s.t}:${s.side}`); } // eski sinyaller için bildirim gelmesin
+    return say(`✅ En düşük sinyal gücü ${n}/5 yapıldı. ${n < 3 ? 'Daha çok ama daha zayıf sinyal gelir.' : n > 3 ? 'Daha az ama daha seçici sinyal gelir.' : 'Varsayılan değer.'}`);
+  }
+  return say(HELP);
+}
+
 async function handleUpdates(firstRun) {
   const res = await tg('getUpdates', { offset: updOffset, timeout: 0, allowed_updates: ['message'] }, 1);
   if (!Array.isArray(res)) return;
@@ -325,10 +365,10 @@ async function handleUpdates(firstRun) {
     updOffset = u.update_id + 1;
     if (firstRun && CHAT) continue; // eski mesajları yok say
     const m = u.message; if (!m || !m.chat) continue;
-    const chat = String(m.chat.id), text = (m.text || '').trim().toLowerCase().split('@')[0];
+    const chat = String(m.chat.id), parts = (m.text || '').trim().split(/\s+/);
+    const cmd = (parts[0] || '').toLowerCase().split('@')[0], arg = parts[1];
     if (chat !== CHAT) { await say(`Chat ID'n: <code>${chat}</code>\nBunu TELEGRAM_CHAT_ID olarak ayarla.`, false, chat); continue; }
-    if (text === '/durum' || text === '/status') await say(statusText());
-    else await say('Komutlar:\n/durum — anlık durum\nSinyaller kendiliğinden gelir.');
+    try { await runCommand(cmd, arg); } catch (e) { log(`Komut hatası: ${e.message}`); }
   }
 }
 
