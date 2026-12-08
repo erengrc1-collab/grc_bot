@@ -223,7 +223,7 @@ export function historyStats(signals, beforeT) {
   const done = signals.filter(s => s.t < beforeT && s.result.status !== 'open');
   if (!done.length) return null;
   const n = done.length, rate = k => done.filter(s => s.result.stage >= k).length / n * 100;
-  return { n, tp1: rate(1), tp2: rate(2), tp3: rate(3), avg: done.reduce((a, s) => a + s.result.pct, 0) / n };
+  return { n, stops: done.filter(s => s.result.status === 'loss').length, tp1: rate(1), tp2: rate(2), tp3: rate(3), avg: done.reduce((a, s) => a + s.result.pct, 0) / n };
 }
 
 // Üst zaman dilimi ile uyum ve ek puanlarla sinyal kalitesi
@@ -245,28 +245,34 @@ const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(
 const pair = sym => sym.replace(/USDT$/, '') + '/USDT';
 const dur = ms => { const m = Math.round(ms / 60000); return m < 60 ? `${m} dk` : `${Math.floor(m / 60)} sa ${m % 60} dk`; };
 
-export function signalMessage(sig, sym, tf, htf, stats, scan = false) {
+const dur3 = ms => { const t = Math.max(0, Math.round(ms / 1000)); return `${Math.floor(t / 3600)} saat ${Math.floor(t % 3600 / 60)} dk ${t % 60} sn`; };
+export function statsLines(stats) {
+  if (!stats || stats.n < 1) return [];
+  return [`🧿 Geçmiş ${stats.n} sinyalde${stats.n < 10 ? ' (az veri)' : ''}:`,
+    `TP alamadan stop olanlar: ${stats.stops} işlem`,
+    `TP1'e: %${Math.round(stats.tp1)} | TP2'ye: %${Math.round(stats.tp2)} | TP3'e: %${Math.round(stats.tp3)}`];
+}
+export function signalMessage(sig, sym, tf, htf, stats) {
   const long = sig.side === 'long', q = quality(sig.score, htf, long), L = [];
-  L.push(`${long ? '🟢' : '🔴'} <b>${long ? 'LONG' : 'SHORT'}</b> · ${esc(pair(sym))} · ${TF_LABEL[tf]}${scan ? ' · 🔎 tarama' : ''}`);
-  L.push(`${q.stars ? q.stars + ' ' : ''}<b>${q.label}</b> (${sig.score}/5${htf ? ` · ${TF_LABEL[htf.tf]} ${htf.up === long ? 'uyumlu ✅' : 'ters yönde ⚠️'}` : ''})`);
-  L.push('');
+  L.push(`${long ? '🟢' : '🔴'} <b>${long ? 'LONG' : 'SHORT'}</b> · ${esc(pair(sym))} · ${TF_LABEL[tf]}`);
+  L.push(`${q.stars ? q.stars + ' ' : ''}<b>${q.label}</b> (${sig.score}/5${htf ? (htf.up === long ? ' ✅' : ' ⚠️') : ''})`);
   L.push(`📍 Giriş aralığı: <b>$${fp(sig.zone.lo)} – $${fp(sig.zone.hi)}</b>`);
   L.push(`🛑 Stop: <b>$${fp(sig.stop)}</b> (-${f2(sig.stopPct)}%)`);
   sig.tps.forEach((tp, n) => L.push(`🎯 TP${n + 1}: <b>$${fp(tp)}</b> (+${f2(sig.tpPct[n])}%)`));
-  L.push('');
-  L.push('TP1 gelince stop girişe, TP2 gelince TP1\'e çekilir.');
-  if (stats && stats.n >= 10) L.push(`📊 Geçmiş ${stats.n} sinyalde: TP1'e %${Math.round(stats.tp1)}, TP3'e %${Math.round(stats.tp3)} ulaştı · ort. net ${pct(stats.avg)}`);
+  const sl = statsLines(stats); if (sl.length) L.push('', ...sl);
   return L.join('\n');
 }
 const resText = r => r.status === 'open' ? `açık${r.stage ? ` · TP${r.stage}` : ''} (${pct(r.pct)})` : r.status === 'win' ? `TP3 ${pct(r.pct)}` : r.status === 'loss' ? `stop ${pct(r.pct)}` : r.status === 'partial' ? `TP${r.stage} sonrası stop ${pct(r.pct)}` : `süre doldu ${pct(r.pct)}`;
-export function progressMessage(o, stage) {
-  const side = o.sig.side === 'long' ? 'LONG' : 'SHORT', tp = o.sig.tps[stage - 1];
-  return `🎯 <b>TP${stage} geldi</b> · ${esc(pair(o.sym))} ${side} · ${TF_LABEL[o.tf]}\n$${fp(tp)} · ${stage === 1 ? 'stop girişe çekildi, işlem artık risksiz' : 'stop TP1\'e çekildi'}`;
-}
-export function finalMessage(o, r) {
+export function progressMessage(o, stage, ms) {
   const side = o.sig.side === 'long' ? 'LONG' : 'SHORT';
-  const head = r.status === 'win' ? '🏆 Tüm hedefler geldi (TP3)' : r.status === 'loss' ? '❌ Stop oldu' : r.status === 'partial' ? `⛔ TP${r.stage} sonrası stop (kâr korumalı)` : '⌛ Süre doldu';
-  return `${head} · ${esc(pair(o.sym))} ${side} · ${TF_LABEL[o.tf]}\nGiriş $${fp(o.sig.entry)} → çıkış $${fp(r.exit)}\nNet sonuç: <b>${pct(r.pct)}</b> (komisyon dahil) · ~${dur(r.bars * TF_MS[o.tf])}`;
+  return `${esc(pair(o.sym))} ${side}\n🎯${'⭐'.repeat(stage)} <b>TP${stage} geldi</b> · $${fp(o.sig.tps[stage - 1])} - ${dur3(ms)}\n➡️ ${stage === 1 ? 'Stop\'u girişe çek' : 'Stop\'u TP1\'e çek'}`;
+}
+export function finalMessage(o, r, ms) {
+  const side = o.sig.side === 'long' ? 'LONG' : 'SHORT', route = `Giriş $${fp(o.sig.entry)} → çıkış $${fp(r.exit)}`;
+  if (r.status === 'win') return `🏆⭐⭐⭐ <b>Tüm hedefler geldi</b>\n${esc(pair(o.sym))} ${side} - ${dur3(ms)}\n${route}\nNet sonuç: <b>${pct(r.pct)}</b>`;
+  const head = r.status === 'loss' ? '❌ Stop oldu' : r.status === 'partial' ? `⛔ TP${r.stage} sonrası stop` : '⌛ Süre doldu';
+  const route2 = r.status === 'partial' ? `Giriş $${fp(o.sig.entry)} → kalan kısım $${fp(r.exit)}'de kapandı (TP${r.stage} kârı alındı)` : route;
+  return `${head} · ${esc(pair(o.sym))} ${side}\n${route2}\nNet sonuç: <b>${pct(r.pct)}</b> - ${dur3(ms)}`;
 }
 
 // ---------------- AĞ ----------------
@@ -359,21 +365,21 @@ const alertedAt = new Map();
 let updOffset = 0;
 
 const htfOf = async (sym, tf) => { const h = HTF_MAP[tf]; if (!h) return null; try { return await getBias(sym, h); } catch (e) { return null; } };
+const hasOpen = sym => open.some(o => o.sym === sym); // bir coinde aynı anda tek açık işlem
 
-async function emit(sym, tf, sig, cs, scan) {
-  const htf = await htfOf(sym, tf);
-  const stats = scan ? null : historyStats(estate[tf]?.signals || [], sig.t);
+async function emit(sym, tf, sig, htf, stats) {
   log(`SİNYAL ${sym} ${tf} ${sig.side} güç ${sig.score}`);
-  await say(signalMessage(sig, sym, tf, htf, stats, scan), muted);
-  open.push({ sym, tf, sig, stage: 0 });
+  await say(signalMessage(sig, sym, tf, htf, stats), muted);
+  open.push({ sym, tf, sig, stage: 0, sigT: sig.t + TF_MS[tf] });
 }
 
+// Ana coin: yeni kapanan mumlardaki sinyal adaylarını toplar (göndermez)
 async function processTf(tf) {
-  const sym = CFG.symbol, b = await sync(sym, tf, 0, 1000), cs = b.cs;
-  const last = lastClosedIdx(cs, tf); if (last < 0) return;
+  const sym = CFG.symbol, b = await sync(sym, tf, 0, 1000), cs = b.cs, out = [];
+  const last = lastClosedIdx(cs, tf); if (last < 0) return out;
   const st = estate[tf] || (estate[tf] = { procT: 0, signals: [] });
   const lastT = cs[last].t;
-  if (lastT <= st.procT) return; // yeni kapanan mum yok
+  if (lastT <= st.procT) return out; // yeni kapanan mum yok
   const prevT = st.procT;
   Object.assign(st, analyze(cs, tf, CFG));
   st.procT = lastT;
@@ -381,11 +387,23 @@ async function processTf(tf) {
     const key = `${sym}:${tf}:${s.t}:${s.side}`;
     if (s.t <= prevT || seen.has(key)) continue;
     seen.add(key);
-    const ak = `${tf}:${s.side}`, prevAlert = alertedAt.get(ak);
+    const prevAlert = alertedAt.get(`${tf}:${s.side}`);
     if (prevAlert && s.t - prevAlert < cdBars(tf, CFG) * TF_MS[tf]) continue; // pencere kaymasından doğan tekrarı engelle
-    alertedAt.set(ak, s.t);
-    await emit(sym, tf, s, cs, false);
+    out.push({ tf, s });
   }
+  return out;
+}
+// Aynı anda birden fazla zaman diliminde sinyal çıkarsa en kaliteli olanı gönderir; açık işlem varsa hiçbirini göndermez
+async function emitBest(cands) {
+  if (!cands.length) return;
+  if (hasOpen(CFG.symbol)) { log(`Açık işlem var, ${cands.length} yeni sinyal atlandı`); return; }
+  let best = null;
+  for (const c of cands) {
+    c.htf = await htfOf(CFG.symbol, c.tf); c.q = quality(c.s.score, c.htf, c.s.side === 'long').q;
+    if (!best || c.q > best.q || (c.q === best.q && TF_MS[c.tf] > TF_MS[best.tf])) best = c;
+  }
+  alertedAt.set(`${best.tf}:${best.s.side}`, best.s.t);
+  await emit(CFG.symbol, best.tf, best.s, best.htf, historyStats(estate[best.tf]?.signals || [], best.s.t));
 }
 
 // Açık sinyallerin TP / stop takibi (oluşmakta olan mum dahil)
@@ -393,17 +411,17 @@ async function trackOpen() {
   for (let k = open.length - 1; k >= 0; k--) {
     const o = open[k];
     let b;
-    try { b = await sync(o.sym, o.tf, o.sym === CFG.symbol ? 0 : 15000, 400); } catch (e) { continue; }
+    try { b = await sync(o.sym, o.tf, o.sym === CFG.symbol ? 2000 : 15000, 400); } catch (e) { continue; }
     const cs = b.cs, idx = cs.findIndex(x => x.t === o.sig.t);
     if (idx < 0) { open.splice(k, 1); continue; }
     const sig = { ...o.sig, i: idx }, closed = lastClosedIdx(cs, o.tf), hold = MAX_HOLD[o.tf] || 24;
-    const r = simulate(cs, sig, cs.length - 1, closed, hold, CFG);
+    const r = simulate(cs, sig, cs.length - 1, closed, hold, CFG), ms = Date.now() - o.sigT;
     if (r.status !== 'open') {
       open.splice(k, 1);
       log(`SONUÇ ${o.sym} ${o.tf} ${r.status} TP${r.stage}`);
-      await say(finalMessage(o, r), r.status === 'timeout' || muted);
+      await say(finalMessage(o, r, ms), r.status === 'timeout' || muted);
     } else if (r.stage > o.stage) {
-      for (let s = o.stage + 1; s <= r.stage; s++) await say(progressMessage(o, s), muted);
+      for (let st = o.stage + 1; st <= r.stage; st++) await say(progressMessage(o, st, ms), muted);
       o.stage = r.stage;
     }
   }
@@ -441,16 +459,20 @@ async function scanRound(tf, boundary) {
     ranked.push({ ...f, htf, q: q.q });
   }
   ranked.sort((a, b) => b.q - a.q || b.s.score - a.s.score);
-  log(`TARAMA ${tf}: ${syms.length} coin, ${found.length} aday, ${Math.min(ranked.length, sp.perRound)} gönderilecek${errs ? `, ${errs} hata` : ''}`);
-  for (const f of ranked.slice(0, sp.perRound)) {
+  log(`TARAMA ${tf}: ${syms.length} coin, ${found.length} aday${errs ? `, ${errs} hata` : ''}`);
+  let sent = 0;
+  for (const f of ranked) {
+    if (sent >= sp.perRound) break;
+    if (hasOpen(f.sym)) continue; // bu coinde zaten açık işlem var
+    sent++;
     SCAN.last.set(`${f.sym}:${tf}:${f.s.side}`, boundary);
     SCAN.log.push({ t: Date.now(), sym: f.sym, tf, side: f.s.side });
     books.set(`${f.sym}:${tf}`, { cs: f.cs, at: Date.now() });
-    log(`SİNYAL(tarama) ${f.sym} ${tf} ${f.s.side} güç ${f.s.score}`);
-    await say(signalMessage(f.s, f.sym, tf, f.htf, null, true), muted);
-    open.push({ sym: f.sym, tf, sig: f.s, stage: 0 });
+    const stats = historyStats(analyze(f.cs, tf, cfgS).signals, f.s.t);
+    await emit(f.sym, tf, f.s, f.htf, stats);
   }
 }
+
 async function scanTick() {
   if (!SCAN.on) return;
   for (const tf of SCAN.tfs) {
@@ -474,7 +496,7 @@ async function statusText(sym) {
   if (sym === CFG.symbol) {
     const s = allSignals().slice(-1)[0];
     if (s) L.push('', `Son sinyal: ${s.side === 'long' ? 'LONG' : 'SHORT'} · ${TF_LABEL[s.tf]} · ${hhmm(s.closeT)} · ${resText(s.result)}`);
-    L.push(`Takipteki açık sinyal: ${open.length}`);
+    L.push(`Takipteki açık işlem: ${open.length}${open.length ? ' (/islemler)' : ''}`);
   }
   return L.join('\n');
 }
@@ -493,61 +515,87 @@ function summaryText() {
   const t = done.reduce((a, s) => a + s.result.pct, 0);
   return `📅 <b>Bugünün özeti</b> (ETH, gece yarısından beri)\nSinyal: ${L.length} (${L.length - done.length} açık)\nTP1'e ulaşan: ${done.filter(s => s.result.stage >= 1).length} · TP3'e ulaşan: ${done.filter(s => s.result.stage >= 3).length} · Stop (zararla): ${done.filter(s => s.result.status === 'loss').length}\nSonuçlananların toplam net sonucu: <b>${pct(t)}</b> (komisyon dahil)${sc ? `\n🔎 Tarama sinyali: ${sc}` : ''}`;
 }
-const HELP = `Komutlar:
-/durum — 15 dk ve 1 saatlik yön (long/short baskın). Başka coin için: /durum sol
-/fiyat — anlık fiyat (/fiyat btc)
+const HELP = `Komutlar (dokunarak kullan):
+/durum — 15 dk ve 1 saatlik yön (long/short baskın)
+/islemler — açık işlemler, giriş, anlık fiyat ve kâr/zarar
 /son — son sinyaller
 /ozet — bugünün özeti
-/sik cok|normal|az — ETH sinyal sıklığı
-/tara ac|kapat|cok|normal|az — Binance taraması
-/tara liste — taranan coinler
-/komisyon 0.1 — gidiş-dönüş komisyon %
-/guc 2 — en düşük sinyal gücü (1-5)
-/sessiz, /sesli — bildirim sesi
-/ayar — mevcut ayarlar
+/fiyat — ETH fiyatı
 
-Not: ayarlar bot yenilenince (yaklaşık 6 saatte bir) varsayılana döner.`;
+Sıklık (ETH): /sik_cok  /sik_normal  /sik_az
+Tarama: /tara_ac  /tara_kapat  /tara_az  /tara_normal  /tara_cok  /tara_liste
+Sinyal gücü: /guc_1  /guc_2  /guc_3  /guc_4  /guc_5
+Komisyon: /komisyon_spot (%0,2)  /komisyon_vadeli (%0,08)
+Başka coin: /durum_btc  /durum_sol  /fiyat_btc (ya da /durum_xrp gibi kendin yaz)
+Ses: /sessiz  /sesli
+Ayarlar: /ayar
+
+Net sonuçlar komisyon dahildir. Ayarlar bot yenilenince (yaklaşık 6 saatte bir) varsayılana döner.`;
+const MENU = [['durum', '15 dk ve 1 saatlik yön (long/short)'], ['islemler', 'Açık işlemler ve anlık kâr/zarar'], ['son', 'Son sinyaller'], ['ozet', 'Bugünün özeti'], ['fiyat', 'Anlık fiyat'],
+  ['sik_cok', 'ETH: çok sık sinyal'], ['sik_normal', 'ETH: normal sıklık'], ['sik_az', 'ETH: seçici'], ['tara_ac', 'Binance taramasını aç'], ['tara_kapat', 'Binance taramasını kapat'],
+  ['tara_liste', 'Taranan coinler'], ['ayar', 'Ayarlar'], ['yardim', 'Komut listesi']];
 
 function resetSignals() { // ayar değişince eski sinyaller için bildirim gelmesin
   for (const tf of CFG.tfs) { const b = books.get(`${CFG.symbol}:${tf}`); if (!b) continue; const st = estate[tf] || (estate[tf] = { procT: 0 }); Object.assign(st, analyze(b.cs, tf, CFG)); for (const s of st.signals) seen.add(`${CFG.symbol}:${tf}:${s.t}:${s.side}`); }
 }
-async function runCommand(cmd, a1) {
+async function openTradesText() {
+  if (!open.length) return '📋 Şu an açık işlem yok.';
+  const L = [`📋 <b>Açık işlemler</b> (${open.length})`]; let n = 0;
+  for (const o of open.slice().sort((a, b) => a.sigT - b.sigT)) {
+    let b; try { b = await sync(o.sym, o.tf, 5000, 400); } catch (e) { b = books.get(`${o.sym}:${o.tf}`); }
+    if (!b) continue;
+    const dir = o.sig.side === 'long' ? 1 : -1, cur = b.cs[b.cs.length - 1].c, p = (cur - o.sig.entry) / o.sig.entry * 100 * dir;
+    const stopNow = o.stage === 0 ? o.sig.stop : o.stage === 1 ? o.sig.entry : o.sig.tps[0];
+    const stat = o.stage === 0 ? 'TP bekleniyor' : o.stage === 1 ? 'TP1 ✅' : 'TP1 ✅ TP2 ✅';
+    L.push('', `${++n}) ${dir === 1 ? '🟢 LONG' : '🔴 SHORT'} · ${esc(pair(o.sym))} · ${TF_LABEL[o.tf]}`,
+      `Giriş $${fp(o.sig.entry)} → Anlık $${fp(cur)}`,
+      `${p >= 0 ? '📈' : '📉'} <b>${pct(p)}</b> · ${stat}`,
+      `Stop $${fp(stopNow)} · Sıradaki hedef: TP${o.stage + 1} $${fp(o.sig.tps[o.stage])}`,
+      `⏱ ${dur3(Date.now() - o.sigT)} önce`);
+  }
+  L.push('', 'Kâr/zarar komisyon hariç, tüm pozisyon tutuluyormuş gibi hesaplanır.');
+  return L.join('\n');
+}
+const PRESET_WORDS = { cok: 'cok', normal: 'normal', az: 'az', secici: 'az' };
+async function runCommand(cmd, args) {
+  const a1 = args[0];
   try {
     if (cmd === '/durum' || cmd === '/status') return say(await statusText(normSym(a1)));
     if (cmd === '/fiyat') { const sym = normSym(a1), cs = await klinesFor(sym, '1m', 2); return say(`${esc(pair(sym))}: <b>$${fp(cs[cs.length - 1].c)}</b>`); }
-  } catch (e) { return say(e.status === 400 ? 'Bu coin Binance\'te bulunamadı. Örnek: /durum btc' : 'Veri şu an alınamadı, biraz sonra tekrar dene.'); }
+  } catch (e) { return say(e.status === 400 ? 'Bu coin Binance\'te bulunamadı. Örnek: /durum_btc' : 'Veri şu an alınamadı, biraz sonra tekrar dene.'); }
+  if (cmd === '/islemler' || cmd === '/islem') return say(await openTradesText());
   if (cmd === '/son') return say(lastText());
   if (cmd === '/ozet') return say(summaryText());
   if (cmd === '/ayar') return say(settingsText());
-  if (cmd === '/sessiz') { muted = true; return say('🔕 Sessiz mod açık: mesajlar gelmeye devam eder ama bildirim sesi çıkarmaz. Geri açmak için /sesli', true); }
+  if (cmd === '/sessiz') { muted = true; return say('🔕 Sessiz mod açık: mesajlar gelmeye devam eder ama bildirim sesi çıkarmaz.\nGeri açmak için: /sesli', true); }
   if (cmd === '/sesli') { muted = false; return say('🔔 Bildirim sesi açık.'); }
   if (cmd === '/sik') {
-    const k = { cok: 'cok', 'çok': 'cok', normal: 'normal', az: 'az', secici: 'az', 'seçici': 'az' }[(a1 || '').toLowerCase()];
-    if (!k) return say(`Şu an: <b>${PRESETS[CFG.preset]?.label || 'özel'}</b> (min güç ${CFG.minScore}/5)\nDeğiştirmek için:\n/sik cok — en sık (zayıf sinyaller de gelir)\n/sik normal\n/sik az — seçici (daha az ama güçlü)`);
+    const k = PRESET_WORDS[a1];
+    if (!k) return say(`Şu an: <b>${PRESETS[CFG.preset]?.label || 'özel'}</b> (min güç ${CFG.minScore}/5)\n/sik_cok — en sık (zayıf sinyaller de gelir)\n/sik_normal\n/sik_az — seçici (daha az ama güçlü)`);
     applyPreset(k); resetSignals();
-    return say(`✅ ETH sinyal sıklığı: <b>${PRESETS[k].label}</b> (min güç ${PRESETS[k].minScore}/5). Yeni ayar sonraki sinyallerden itibaren geçerli.`);
+    return say(`✅ ETH sinyal sıklığı: <b>${PRESETS[k].label}</b> (min güç ${PRESETS[k].minScore}/5). Sonraki sinyallerden itibaren geçerli.`);
   }
   if (cmd === '/guc') {
     const n = Number(a1);
-    if (!Number.isInteger(n) || n < 1 || n > 5) return say(`Şu anki en düşük güç: ${CFG.minScore}/5. Değiştirmek için örneğin /guc 2 yaz (1-5 arası).`);
+    if (!Number.isInteger(n) || n < 1 || n > 5) return say(`Şu anki en düşük güç: ${CFG.minScore}/5.\n/guc_1  /guc_2  /guc_3  /guc_4  /guc_5`);
     CFG.minScore = n; resetSignals(); return say(`✅ En düşük sinyal gücü ${n}/5 yapıldı.`);
   }
   if (cmd === '/komisyon') {
-    const n = Number((a1 || '').replace(',', '.'));
-    if (!Number.isFinite(n) || n < 0 || n > 2) return say(`Şu anki komisyon: %${f2(CFG.feePct)} (gidiş-dönüş). Değiştirmek için örneğin /komisyon 0.1 yaz. Vadeli işlemde genelde ~0.08, spotta 0.2.`);
+    const n = a1 === 'spot' ? 0.2 : a1 === 'vadeli' ? 0.08 : args.length ? Number(args.join('.').replace(',', '.')) : NaN;
+    if (!Number.isFinite(n) || n < 0 || n > 2) return say(`Şu anki komisyon: %${f2(CFG.feePct)} (gidiş-dönüş).\n/komisyon_spot (%0,2)\n/komisyon_vadeli (%0,08)`);
     CFG.feePct = n; resetSignals(); return say(`✅ Komisyon %${f2(n)} olarak ayarlandı. Düşük komisyonda küçük hedefli (özellikle 1 dk) sinyaller de geçer.`);
   }
   if (cmd === '/tara') {
-    const x = (a1 || '').toLowerCase();
-    if (x === 'ac' || x === 'aç') { SCAN.on = true; return say('🔎 Tarama açıldı.'); }
-    if (x === 'kapat') { SCAN.on = false; return say('🔎 Tarama kapatıldı.'); }
-    const k = { cok: 'cok', 'çok': 'cok', normal: 'normal', az: 'az', secici: 'az', 'seçici': 'az' }[x];
+    if (a1 === 'ac') { SCAN.on = true; return say('🔎 Tarama açıldı.'); }
+    if (a1 === 'kapat') { SCAN.on = false; return say('🔎 Tarama kapatıldı.'); }
+    const k = PRESET_WORDS[a1];
     if (k) { SCAN.preset = k; SCAN.on = true; return say(`🔎 Tarama sıklığı: <b>${SCAN_PRESETS[k].label}</b> (her turda en çok ${SCAN_PRESETS[k].perRound} sinyal).`); }
-    if (x === 'liste') { try { const l = await scanSymbols(); return say(`🔎 Taranan ${l.length} coin (24s hacme göre):\n${l.map(s => s.replace(/USDT$/, '')).join(', ')}`); } catch (e) { return say('Liste şu an alınamadı.'); } }
-    return say(`${settingsText()}\n\nKomutlar: /tara ac · /tara kapat · /tara cok|normal|az · /tara liste`);
+    if (a1 === 'liste') { try { const l = await scanSymbols(); return say(`🔎 Taranan ${l.length} coin (24s hacme göre):\n${l.map(s => s.replace(/USDT$/, '')).join(', ')}`); } catch (e) { return say('Liste şu an alınamadı.'); } }
+    return say(`${settingsText()}\n\n/tara_ac  /tara_kapat\n/tara_cok  /tara_normal  /tara_az\n/tara_liste`);
   }
   return say(HELP);
 }
+const asc = t => t.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/ı/g, 'i');
 
 async function handleUpdates(firstRun) {
   const res = await tg('getUpdates', { offset: updOffset, timeout: 0, allowed_updates: ['message'] }, 1);
@@ -556,10 +604,10 @@ async function handleUpdates(firstRun) {
     updOffset = u.update_id + 1;
     if (firstRun && CHAT) continue; // eski mesajları yok say
     const m = u.message; if (!m || !m.chat) continue;
-    const chat = String(m.chat.id), parts = (m.text || '').trim().split(/\s+/);
-    const cmd = (parts[0] || '').toLowerCase().split('@')[0];
+    const chat = String(m.chat.id);
     if (chat !== CHAT) { await say(`Chat ID'n: <code>${chat}</code>\nBunu TELEGRAM_CHAT_ID olarak ayarla.`, false, chat); continue; }
-    try { await runCommand(cmd, parts[1]); } catch (e) { log(`Komut hatası: ${e.message}`); }
+    const toks = asc((m.text || '').trim()).replace(/@\w+/, '').split(/[\s_]+/).filter(Boolean); // boşluk ve _ ikisi de ayırıcı
+    try { await runCommand(toks[0] || '', toks.slice(1)); } catch (e) { log(`Komut hatası: ${e.message}`); }
   }
 }
 
@@ -571,21 +619,26 @@ export async function main() {
   log(`Grc başlıyor · ${CFG.symbol} ${CFG.tfs.join(',')} · her ${CFG.pollMs / 1000} sn · sıklık ${CFG.preset} · tarama ${SCAN.on ? SCAN.preset + ' ' + SCAN.tfs.join(',') : 'kapalı'}`);
   await handleUpdates(true);
   if (!CHAT) log('TELEGRAM_CHAT_ID yok: kurulum modu (bota mesaj yazınca Chat ID\'ni yanıtlar, sinyal göndermez).');
+  const restore = []; // başlangıçta açık görünen eski sinyaller
   for (const tf of CFG.tfs) {
     const b = await sync(CFG.symbol, tf, 0, 1000), st = estate[tf] = { procT: 0, signals: [] };
     Object.assign(st, analyze(b.cs, tf, CFG));
     st.procT = st.last >= 0 ? b.cs[st.last].t : 0;
-    for (const s of st.signals) { seen.add(`${CFG.symbol}:${tf}:${s.t}:${s.side}`); if (s.result.status === 'open') open.push({ sym: CFG.symbol, tf, sig: s, stage: s.result.stage }); }
+    for (const s of st.signals) { seen.add(`${CFG.symbol}:${tf}:${s.t}:${s.side}`); if (s.result.status === 'open') restore.push({ sym: CFG.symbol, tf, sig: s, stage: s.result.stage, sigT: s.t + TF_MS[tf] }); }
     log(`${tf}: ${b.cs.length} mum, geçmiş sinyal ${st.signals.length}, elenen ${st.rejected}`);
   }
-  await say(`Grc çalışıyor ✅ · ${CFG.symbol.replace('USDT', '')} ${CFG.tfs.map(t => TF_LABEL[t]).join(', ')} · sıklık: ${PRESETS[CFG.preset].label}${SCAN.on ? ` · tarama: ${SCAN_PRESETS[SCAN.preset].label}` : ''}\nKomutlar için /yardim`, true);
+  if (restore.length) { restore.sort((a, b) => b.sigT - a.sigT); open.push(restore[0]); } // bir coinde tek açık işlem: en yenisini takip et
+  await tg('setMyCommands', { commands: MENU.map(([command, description]) => ({ command, description })) }, 1);
+  await say(`Grc çalışıyor ✅ · ${CFG.symbol.replace('USDT', '')} ${CFG.tfs.map(t => TF_LABEL[t]).join(', ')} · sıklık: ${PRESETS[CFG.preset].label}${SCAN.on ? ` · tarama: ${SCAN_PRESETS[SCAN.preset].label}` : ''}\nKomutlar: /yardim`, true);
 
   let fails = 0, warned = false;
   while (!CFG.maxRunMs || Date.now() - start < CFG.maxRunMs) {
     const t0 = Date.now();
     try {
-      for (const tf of CFG.tfs) await processTf(tf);
-      await trackOpen();
+      const cands = [];
+      for (const tf of CFG.tfs) cands.push(...await processTf(tf));
+      await trackOpen();      // önce kapanan işlemler
+      await emitBest(cands);  // sonra yeni sinyal (açık işlem yoksa)
       await scanTick();
       await handleUpdates(false);
       if (warned) { await say('Veri bağlantısı geri geldi ✅', true); warned = false; }
